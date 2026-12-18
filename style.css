@@ -1754,6 +1754,16 @@ body[data-active-tab="assets"] .country-section:has(#taiwan-summary) {
   gap: 8px;
 }
 
+#credit-card-pay-account {
+  grid-column: 1 / -1;
+}
+
+.credit-card-form button:disabled,
+.credit-card-pay:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .credit-card-form input,
 .credit-card-form select {
   min-width: 0;

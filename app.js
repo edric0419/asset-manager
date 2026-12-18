@@ -238,12 +238,24 @@ function isUuid(value) {
 
 function makeDatabaseIds(data = financeData) {
   const collections = ["assets", "income", "expenses", "personalExpenses", "liabilities"];
-  Object.values(data.months).forEach((monthRegions) => {
+  const card = data.creditCard;
+  Object.entries(data.months).forEach(([month, monthRegions]) => {
     ["taiwan", "malaysia"].forEach((country) => {
       const region = monthRegions[country];
       collections.forEach((collection) => {
         region[collection].forEach((item) => {
-          if (!isUuid(item.id)) item.id = globalThis.crypto.randomUUID();
+          if (isUuid(item.id)) return;
+          const oldId = item.id;
+          item.id = globalThis.crypto.randomUUID();
+          if (!oldId || !card || country !== "taiwan") return;
+          if (collection === "assets" && card.setting?.paymentAssetId === oldId) {
+            card.setting.paymentAssetId = item.id;
+          }
+          for (const bill of card.bills || []) {
+            if (bill.statementMonth !== month) continue;
+            if (collection === "assets" && bill.paymentAssetId === oldId) bill.paymentAssetId = item.id;
+            if (collection === "liabilities" && bill.liabilityRecordId === oldId) bill.liabilityRecordId = item.id;
+          }
         });
       });
     });
@@ -743,6 +755,7 @@ async function writeUnbilledBalances(userId, balances, remoteBalances) {
 async function writeCloudData(userId, data, remoteData) {
   await writeUnbilledBalances(userId, data.creditCard?.unbilled || {}, remoteData.creditCard?.unbilled || {});
   normaliseCreditCardData(data);
+  makeDatabaseIds(data);
   // Write the card bill first. If the database migration is missing or invalid,
   // do not save the matching liability on its own and create an orphan.
   if (creditCardSchemaReady) {
@@ -755,7 +768,7 @@ async function writeCloudData(userId, data, remoteData) {
         statement_day: Number(card.setting.statementDay || 3),
         record_day: Number(card.setting.recordDay || 14),
         payment_day: Number(card.setting.paymentDay || 18),
-        payment_asset_id: card.setting.paymentAssetId || null,
+        payment_asset_id: isUuid(card.setting.paymentAssetId) ? card.setting.paymentAssetId : null,
         updated_at: new Date().toISOString(),
       }, { onConflict: "user_id" });
       if (error) throw error;
@@ -764,13 +777,12 @@ async function writeCloudData(userId, data, remoteData) {
       const { error } = await supabaseClient.from("credit_card_bills").upsert(card.bills.map((bill) => ({
         id: bill.id, user_id: userId, country: "taiwan", statement_month: bill.statementMonth,
         amount: Number(bill.amount), status: bill.status, liability_record_id: bill.liabilityRecordId,
-        payment_asset_id: bill.paymentAssetId || null, paid_at: bill.paidAt || null,
+        payment_asset_id: isUuid(bill.paymentAssetId) ? bill.paymentAssetId : null, paid_at: bill.paidAt || null,
       })), { onConflict: "user_id,statement_month" });
       if (error) throw error;
     }
   }
 
-  makeDatabaseIds(data);
   const records = getCloudRecords(userId, data);
   const recordsResult = records.length
     ? await supabaseClient.from("finance_records").upsert(records, { onConflict: "id" })
@@ -1425,7 +1437,7 @@ function parseExcelImport(workbook) {
       throw new Error(`资产明细 第 ${rowNumber} 行的外币账户只能用于台湾的银行账户。`);
     }
     getImportedRegion(month, regionId).assets.push({
-      id: createRecordId("asset"),
+      id: globalThis.crypto.randomUUID(),
       category,
       ownership,
       institution,
@@ -1691,8 +1703,14 @@ function copyPreviousAssets() {
     return;
   }
 
-  regions.malaysia.assets = (previousRegions.malaysia.assets || []).map((asset) => ({ ...structuredClone(asset), id: createRecordId("asset") }));
-  regions.taiwan.assets = (previousRegions.taiwan.assets || []).map((asset) => ({ ...structuredClone(asset), id: createRecordId("asset") }));
+  regions.malaysia.assets = (previousRegions.malaysia.assets || []).map((asset) => ({ ...structuredClone(asset), id: globalThis.crypto.randomUUID() }));
+  const setting = financeData.creditCard?.setting;
+  const previousPaymentAsset = taiwanPaymentAssets(previousMonth).find((asset) => asset.id === setting?.paymentAssetId);
+  regions.taiwan.assets = (previousRegions.taiwan.assets || []).map((asset) => {
+    const copied = { ...structuredClone(asset), id: globalThis.crypto.randomUUID() };
+    if (asset === previousPaymentAsset) setting.paymentAssetId = copied.id;
+    return copied;
+  });
   saveRegions();
   renderAll();
   alert("已复制上个月资产资料。");
@@ -2271,7 +2289,7 @@ function setupAssetForm(id, region) {
     }
 
     currentRegion.assets.push({
-      id: createRecordId("asset"),
+      id: globalThis.crypto.randomUUID(),
       category: categoryInput.value,
       ownership: ownershipInput.value,
       institution,
@@ -2474,8 +2492,59 @@ function setupNoteForm(id, context = "") {
   });
 }
 
-function taiwanPaymentAssets() {
-  return regions.taiwan.assets.filter((asset) => (asset.ownership || "owned") === "owned");
+function taiwanPaymentAssets(month = selectedMonth) {
+  return (financeData.months[month]?.taiwan.assets || []).filter((asset) => (asset.ownership || "owned") === "owned");
+}
+
+function paymentAssetLabel(asset) {
+  return asset.institution ? asset.institution + " " + asset.name : asset.name;
+}
+
+function paymentAssetPicker(id, assets) {
+  return `<select id="${id}" aria-label="选择本月扣款账户" ${assets.length ? "" : "disabled"}>
+    <option value="">${assets.length ? "请选择本月扣款账户" : "本月没有可用的台湾自有资产"}</option>
+    ${assets.map((asset) => `<option value="${escapeHtml(asset.id)}">${escapeHtml(paymentAssetLabel(asset))} · ${money("NT$", asset.amount)}</option>`).join("")}
+  </select>`;
+}
+
+function getCreditCardPayment(billId, assetId) {
+  const bill = financeData.creditCard?.bills.find((item) => item.id === billId);
+  if (!bill || bill.status !== "open" || bill.statementMonth !== selectedMonth) {
+    return { error: "找不到当前月份的待付款账单。" };
+  }
+  const region = financeData.months[bill.statementMonth]?.taiwan;
+  const liabilityIndex = region?.liabilities.findIndex((item) => item.id === bill.liabilityRecordId) ?? -1;
+  if (liabilityIndex < 0) return { error: "找不到这笔账单对应的信用卡负债。" };
+  const asset = taiwanPaymentAssets(bill.statementMonth).find((item) => item.id === assetId);
+  if (!asset) return { error: "请选择账单当月的台湾扣款账户。" };
+  const amount = Number(bill.amount);
+  const balance = Number(asset.amount);
+  if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(balance) || balance < amount) {
+    return { error: "付款金额无效，或所选账户余额不足。" };
+  }
+  return { bill, region, liabilityIndex, asset, amount, balance };
+}
+
+function recordCreditCardPayment(billId, assetId) {
+  const payment = getCreditCardPayment(billId, assetId);
+  if (payment.error) return alert(payment.error);
+  const { amount, bill } = payment;
+  const label = paymentAssetLabel(payment.asset);
+  if (!confirm(`确定将 ${bill.statementMonth} 账单标记为已付款，并从「${label}」扣除 ${money("NT$", amount)} 吗？`)) return;
+
+  const confirmed = getCreditCardPayment(billId, assetId);
+  if (confirmed.error) return alert(confirmed.error);
+  if (confirmed.amount !== amount || paymentAssetLabel(confirmed.asset) !== label) {
+    return alert("付款资料已变更，请重新确认。");
+  }
+  confirmed.asset.amount = confirmed.balance - confirmed.amount;
+  confirmed.region.liabilities.splice(confirmed.liabilityIndex, 1);
+  confirmed.bill.paymentAssetId = confirmed.asset.id;
+  confirmed.bill.status = "paid";
+  confirmed.bill.paidAt = new Date().toISOString();
+  saveRegions();
+  renderAll();
+  showToast("信用卡账单已标记为已付款。");
 }
 
 function renderUnbilledBalance(card) {
@@ -2567,12 +2636,19 @@ function renderCreditCard() {
 
   const paymentAsset = assets.find((asset) => asset.id === card.setting.paymentAssetId);
   const currentBill = card.bills.find((bill) => bill.statementMonth === selectedMonth);
+  const linkedPaymentAsset = currentBill && assets.find((asset) => asset.id === currentBill.paymentAssetId);
+  const needsPaymentAccount = currentBill?.status === "open" && !linkedPaymentAsset;
+  const billAccountPicker = needsPaymentAccount
+    ? `<div class="credit-card-form">${paymentAssetPicker("credit-card-pay-account", assets)}</div>` : "";
+  const registrationAccountPicker = !currentBill && !paymentAsset
+    ? paymentAssetPicker("credit-card-register-account", assets) : "";
   const openBills = card.bills.filter((bill) => bill.status === "open").sort((first, second) => first.statementMonth.localeCompare(second.statementMonth));
   cardSection.innerHTML = `<div class="credit-card-heading"><div><h3>信用卡账单</h3><p>${escapeHtml(card.setting.cardName)} · 每月 ${card.setting.statementDay} 日结账／${card.setting.recordDay} 日登记／${card.setting.paymentDay} 日付款</p></div><button type="button" id="credit-card-change-settings">设定</button></div>
     <p class="credit-card-payment-account">默认付款账户：${paymentAsset ? escapeHtml(paymentAsset.institution ? `${paymentAsset.institution} ${paymentAsset.name}` : paymentAsset.name) : "未找到付款账户"}</p>
     <section class="credit-card-unbilled" id="credit-card-unbilled"></section>
     ${!currentBill ? `<p class="credit-card-unbilled-hint">登记前请核对银行 App，确认未结账总额已排除刚结账的消费。</p>` : ""}
-    ${currentBill ? `<div class="credit-card-bill"><span>${escapeHtml(selectedMonth)} 已结账账单</span><strong>${money("NT$", currentBill.amount)}</strong><b class="${currentBill.status === "paid" ? "credit-card-paid" : "credit-card-open"}">${currentBill.status === "paid" ? "已付款" : "待付款"}</b>${currentBill.status === "open" ? `<button type="button" class="credit-card-pay" data-credit-card-bill-id="${currentBill.id}">标记已付款</button>` : ""}</div>` : `<div class="credit-card-form"><input id="credit-card-bill-amount" type="text" inputmode="decimal" data-amount-input placeholder="输入 ${selectedMonth} 已结账账单总额（NT$）"><button type="button" id="credit-card-register-bill">登记已结账账单</button></div>`}
+    ${billAccountPicker}
+    ${currentBill ? `<div class="credit-card-bill"><span>${escapeHtml(selectedMonth)} 已结账账单</span><strong>${money("NT$", currentBill.amount)}</strong><b class="${currentBill.status === "paid" ? "credit-card-paid" : "credit-card-open"}">${currentBill.status === "paid" ? "已付款" : "待付款"}</b>${currentBill.status === "open" ? `<button type="button" class="credit-card-pay" data-credit-card-bill-id="${escapeHtml(currentBill.id)}" ${needsPaymentAccount && !assets.length ? "disabled" : ""}>标记已付款</button>` : ""}</div>` : `<div class="credit-card-form"><input id="credit-card-bill-amount" type="text" inputmode="decimal" data-amount-input placeholder="输入 ${selectedMonth} 已结账账单总额（NT$）">${registrationAccountPicker}<button type="button" id="credit-card-register-bill" ${assets.length ? "" : "disabled"}>登记已结账账单</button></div>`}
     ${openBills.filter((bill) => bill.statementMonth !== selectedMonth).length ? `<div class="credit-card-open-list"><span>其他待付款账单</span>${openBills.filter((bill) => bill.statementMonth !== selectedMonth).map((bill) => `<p>${escapeHtml(bill.statementMonth)} · ${money("NT$", bill.amount)}</p>`).join("")}</div>` : ""}`;
 
   renderUnbilledBalance(card);
@@ -2584,33 +2660,22 @@ function renderCreditCard() {
     const amount = Number(document.getElementById("credit-card-bill-amount").value);
     if (!Number.isFinite(amount) || amount <= 0) return alert("请输入大于 0 的已结账账单金额。");
     if (card.bills.some((bill) => bill.statementMonth === selectedMonth)) return alert("这个月份已经登记过信用卡账单。");
+    const paymentAssetId = paymentAsset?.id || document.getElementById("credit-card-register-account")?.value;
+    if (!taiwanPaymentAssets().some((asset) => asset.id === paymentAssetId)) return alert("请先选择账单当月的付款账户。");
     const liabilityRecordId = globalThis.crypto.randomUUID();
     regions.taiwan.liabilities.push({ id: liabilityRecordId, name: `${card.setting.cardName} 待付款（${selectedMonth}）`, amount });
     card.bills.push({
       id: globalThis.crypto.randomUUID(), country: "taiwan", statementMonth: selectedMonth, amount, status: "open",
-      liabilityRecordId, paymentAssetId: card.setting.paymentAssetId, paidAt: null,
+      liabilityRecordId, paymentAssetId, paidAt: null,
     });
     saveRegions();
     renderAll();
     showToast("已登记信用卡账单；未新增损益表支出。");
   });
-  cardSection.querySelectorAll(".credit-card-pay").forEach((button) => {
-    button.addEventListener("click", () => {
-      const bill = card.bills.find((item) => item.id === button.dataset.creditCardBillId);
-      if (!bill || bill.status !== "open") return;
-      const asset = regions.taiwan.assets.find((item) => item.id === bill.paymentAssetId);
-      const liabilityIndex = regions.taiwan.liabilities.findIndex((item) => item.id === bill.liabilityRecordId);
-      if (!asset || liabilityIndex < 0) return alert("找不到对应付款资产或信用卡负债，请先检查本月资产资料。");
-      if (Number(asset.amount) < Number(bill.amount)) return alert("默认付款账户余额不足，请先更新资产金额或更换付款账户。");
-      if (!confirm(`确定从「${asset.institution ? `${asset.institution} ${asset.name}` : asset.name}」扣除 ${money("NT$", bill.amount)} 并完成付款吗？`)) return;
-      asset.amount = Number(asset.amount) - Number(bill.amount);
-      regions.taiwan.liabilities.splice(liabilityIndex, 1);
-      bill.status = "paid";
-      bill.paidAt = new Date().toISOString();
-      saveRegions();
-      renderAll();
-      showToast("信用卡账单已付款，未重复计入损益表。");
-    });
+  const payButton = cardSection.querySelector(".credit-card-pay");
+  payButton?.addEventListener("click", () => {
+    const assetId = linkedPaymentAsset?.id || document.getElementById("credit-card-pay-account")?.value;
+    recordCreditCardPayment(payButton.dataset.creditCardBillId, assetId);
   });
 }
 
